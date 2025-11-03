@@ -1,0 +1,686 @@
+"""
+Complete PTV Wake Analysis - All-in-One Version
+================================================
+Everything you need in ONE file!
+
+Just run: streamlit run complete_ptv_analysis.py
+Or: python -m streamlit run complete_ptv_analysis.py
+"""
+
+import streamlit as st
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter, label, center_of_mass
+from scipy.optimize import curve_fit
+import io
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set page config
+st.set_page_config(
+    page_title="PTV Wake Analysis",
+    page_icon="✈️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Custom CSS
+st.markdown("""
+<style>
+    .big-font {font-size:20px !important; font-weight: bold;}
+    .stAlert {padding: 1rem;}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ============================================================================
+# ANALYSIS CLASSES
+# ============================================================================
+
+class WakeSurveyAnalysis:
+    """Complete wake survey analysis with all methods"""
+    
+    def __init__(self, span=0.42, chord=0.30, U_inf=10.0, rho=1.225, alpha=0):
+        self.b = span
+        self.c = chord
+        self.AR = span / chord
+        self.U_inf = U_inf
+        self.rho = rho
+        self.alpha = alpha
+        self.q_inf = 0.5 * rho * U_inf**2
+        self.S_ref = span * chord
+        
+    def load_data(self, df):
+        """Load and validate PTV data"""
+        
+        # Auto-detect columns
+        position_patterns = {
+            'X': ['x [mm]', 'x[mm]', 'X [mm]', 'X', 'x'],
+            'Y': ['y [mm]', 'y[mm]', 'Y [mm]', 'Y', 'y'],
+            'Z': ['z [mm]', 'z[mm]', 'Z [mm]', 'Z', 'z']
+        }
+        
+        velocity_patterns = {
+            'U': ['Velocity u', 'velocity u', 'u [m/s]', 'U', 'u'],
+            'V': ['Velocity v', 'velocity v', 'v [m/s]', 'V', 'v'],
+            'W': ['Velocity w', 'velocity w', 'w [m/s]', 'W', 'w']
+        }
+        
+        vorticity_patterns = [
+            'Vorticity w_x', 'vorticity w_x', 
+            'Vorticity w_x (dw/dy - dv/dz) [1/s]',
+            'vorticity', 'Vorticity', 'omega_x', 'wx', 'w_x'
+        ]
+        
+        def find_column(patterns, columns):
+            for pattern in patterns:
+                if pattern in columns:
+                    return pattern
+            return None
+        
+        # Find columns
+        col_x = find_column(position_patterns['X'], df.columns)
+        col_y = find_column(position_patterns['Y'], df.columns)
+        col_z = find_column(position_patterns['Z'], df.columns)
+        col_u = find_column(velocity_patterns['U'], df.columns)
+        col_v = find_column(velocity_patterns['V'], df.columns)
+        col_w = find_column(velocity_patterns['W'], df.columns)
+        col_vort = find_column(vorticity_patterns, df.columns)
+        
+        # Fallback to first 6 columns
+        if None in [col_x, col_y, col_z, col_u, col_v, col_w]:
+            if len(df.columns) >= 6:
+                col_x, col_y, col_z = df.columns[0], df.columns[1], df.columns[2]
+                col_u, col_v, col_w = df.columns[3], df.columns[4], df.columns[5]
+            else:
+                raise ValueError("Cannot identify required columns")
+        
+        # Unit conversion (mm to m if needed)
+        needs_conversion = abs(df[col_x].iloc[0]) > 10
+        scale = 1000.0 if needs_conversion else 1.0
+        
+        self.x_raw = df[col_x].values / scale
+        self.y_raw = df[col_y].values / scale
+        self.z_raw = df[col_z].values / scale
+        self.u_raw = df[col_u].values
+        self.v_raw = df[col_v].values
+        self.w_raw = df[col_w].values
+        
+        # Vorticity
+        if col_vort:
+            self.vorticity_raw = df[col_vort].values
+            self.has_lavision_vorticity = True
+        else:
+            self.vorticity_raw = None
+            self.has_lavision_vorticity = False
+        
+        # Remove NaN
+        valid = (np.isfinite(self.x_raw) & np.isfinite(self.y_raw) & 
+                np.isfinite(self.z_raw) & np.isfinite(self.u_raw) & 
+                np.isfinite(self.v_raw) & np.isfinite(self.w_raw))
+        
+        self.x_raw = self.x_raw[valid]
+        self.y_raw = self.y_raw[valid]
+        self.z_raw = self.z_raw[valid]
+        self.u_raw = self.u_raw[valid]
+        self.v_raw = self.v_raw[valid]
+        self.w_raw = self.w_raw[valid]
+        if self.has_lavision_vorticity:
+            self.vorticity_raw = self.vorticity_raw[valid]
+        
+        self.n_points = len(self.x_raw)
+        
+        # Calculate measurement plane location
+        self.x_plane = np.mean(self.x_raw)  # Average X position
+        self.x_c_ratio = self.x_plane / self.c  # Downstream distance in chord lengths
+        
+        return self
+    
+    def create_grid(self, ny=80):
+        """Create uniform grid for analysis"""
+        nz = int(ny * 0.75)
+        y_uniform = np.linspace(self.y_raw.min(), self.y_raw.max(), ny)
+        z_uniform = np.linspace(self.z_raw.min(), self.z_raw.max(), nz)
+        self.Y_grid, self.Z_grid = np.meshgrid(y_uniform, z_uniform)
+        self.dy = y_uniform[1] - y_uniform[0]
+        self.dz = z_uniform[1] - z_uniform[0]
+        
+        # Interpolate
+        points = np.column_stack([self.y_raw, self.z_raw])
+        self.U_grid = griddata(points, self.u_raw, (self.Y_grid, self.Z_grid), 
+                              method='cubic', fill_value=self.U_inf)
+        self.V_grid = griddata(points, self.v_raw, (self.Y_grid, self.Z_grid), 
+                              method='cubic', fill_value=0.0)
+        self.W_grid = griddata(points, self.w_raw, (self.Y_grid, self.Z_grid), 
+                              method='cubic', fill_value=0.0)
+        
+        self.U_pert = self.U_grid - self.U_inf
+        
+        return self
+    
+    def calculate_vorticity(self):
+        """Calculate vorticity using best available method"""
+        
+        if self.has_lavision_vorticity:
+            # Use LaVision pre-calculated (best!)
+            points = np.column_stack([self.y_raw, self.z_raw])
+            vorticity_full = griddata(points, self.vorticity_raw, 
+                                     (self.Y_grid, self.Z_grid), 
+                                     method='cubic', fill_value=0.0)
+            # Get dimensions for cell-centered values
+            nz, ny = vorticity_full.shape[0]-1, vorticity_full.shape[1]-1
+            self.vorticity = vorticity_full[:nz, :ny]  # Store trimmed version
+        else:
+            # Calculate from circulation
+            nz, ny = self.Y_grid.shape[0]-1, self.Y_grid.shape[1]-1
+            self.vorticity = np.zeros((nz, ny))
+        
+        # Calculate circulation
+        self.circulation = np.zeros((nz, ny))
+        for i in range(nz):
+            for j in range(ny):
+                if self.has_lavision_vorticity:
+                    # Average vorticity over cell (now safe since we have full grid)
+                    vort_avg = 0.25 * (vorticity_full[i,j] + vorticity_full[i+1,j] + 
+                                      vorticity_full[i,j+1] + vorticity_full[i+1,j+1])
+                else:
+                    gamma = (0.5 * (self.V_grid[i,j] + self.V_grid[i,j+1]) * self.dy +
+                            0.5 * (self.W_grid[i,j+1] + self.W_grid[i+1,j+1]) * self.dz -
+                            0.5 * (self.V_grid[i+1,j] + self.V_grid[i+1,j+1]) * self.dy -
+                            0.5 * (self.W_grid[i,j] + self.W_grid[i+1,j]) * self.dz)
+                    vort_avg = gamma / (self.dy * self.dz)
+                    self.vorticity[i,j] = vort_avg
+                
+                self.circulation[i,j] = vort_avg * self.dy * self.dz
+        
+        return self
+    
+    def solve_stream_function(self):
+        """Calculate stream function via Poisson equation"""
+        nz, ny = self.circulation.shape
+        self.psi = np.zeros((nz, ny))
+        
+        for i in range(nz):
+            for j in range(ny):
+                for i_p in range(nz):
+                    for j_p in range(ny):
+                        dy_diff = (j_p + 0.5 - j) * self.dy
+                        dz_diff = (i_p + 0.5 - i) * self.dz
+                        r_sq = dy_diff**2 + dz_diff**2
+                        if r_sq > 1e-10:
+                            self.psi[i,j] -= self.circulation[i_p, j_p] / (4*np.pi) * np.log(r_sq)
+        
+        return self
+    
+    def calculate_drag(self):
+        """Calculate induced drag using Maskell and KE methods"""
+        
+        # Maskell method
+        drag_integrand = self.psi * self.circulation
+        D_i = 0.5 * self.rho * np.sum(drag_integrand)
+        self.C_Di_maskell = D_i / (self.q_inf * self.S_ref)
+        
+        # KE method
+        KE_pert = self.V_grid**2 + self.W_grid**2
+        D_i_ke = 0.5 * self.rho * np.sum(KE_pert) * self.dy * self.dz
+        self.C_Di_ke = D_i_ke / (self.q_inf * self.S_ref)
+        
+        # Theoretical
+        self.C_Di_theory = 1.0 / (np.pi * self.AR)
+        
+        return self
+    
+    def full_analysis(self, ny=80):
+        """Run complete analysis"""
+        self.create_grid(ny)
+        self.calculate_vorticity()
+        self.solve_stream_function()
+        self.calculate_drag()
+        
+        return {
+            'C_Di_maskell': self.C_Di_maskell,
+            'C_Di_ke': self.C_Di_ke,
+            'C_Di_theory': self.C_Di_theory,
+            'max_vorticity': np.abs(self.vorticity).max(),
+            'n_points': self.n_points,
+            'has_vorticity': self.has_lavision_vorticity
+        }
+
+
+def grid_convergence_study(analyzer, df, ny_values=[40, 60, 80, 100]):
+    """Perform grid convergence study"""
+    results = []
+    
+    for ny in ny_values:
+        analyzer.load_data(df)
+        result = analyzer.full_analysis(ny)
+        result['ny'] = ny
+        result['n_cells'] = ny * int(ny * 0.75)
+        results.append(result)
+    
+    df_results = pd.DataFrame(results)
+    
+    # Convergence metric
+    C_Di_fine = df_results.iloc[-1]['C_Di_maskell']
+    C_Di_coarse = df_results.iloc[0]['C_Di_maskell']
+    convergence = abs(C_Di_fine - C_Di_coarse) / C_Di_fine * 100
+    
+    return df_results, convergence
+
+
+def generate_commentary(results, convergence, has_vorticity, x_c_ratio=None):
+    """Generate automated expert commentary"""
+    commentary = []
+    
+    # Measurement location check
+    if x_c_ratio is not None:
+        if 0.5 <= x_c_ratio <= 1.5:
+            commentary.append(f"✅ **Good measurement location**: x/c = {x_c_ratio:.2f} (optimal range)")
+        elif x_c_ratio < 0.5:
+            commentary.append(f"⚠️ **Too close to wing**: x/c = {x_c_ratio:.2f} (recommend 0.5-1.5)")
+        elif x_c_ratio > 2.0:
+            commentary.append(f"⚠️ **Too far downstream**: x/c = {x_c_ratio:.2f} (wake dissipation significant)")
+        else:
+            commentary.append(f"⚠️ **Suboptimal location**: x/c = {x_c_ratio:.2f} (recommend 0.8-1.2)")
+    
+    # Data quality
+    if results['n_points'] < 1000:
+        commentary.append("⚠️ **Low spatial resolution**: Consider denser measurements")
+    else:
+        commentary.append("✅ **Good spatial resolution**: Sufficient data points")
+    
+    # Vorticity source
+    if has_vorticity:
+        commentary.append("✅ **Using LaVision vorticity**: Most accurate method")
+    else:
+        commentary.append("⚠️ **Computing vorticity from velocities**: Less accurate")
+    
+    # Grid convergence
+    if convergence < 2:
+        commentary.append(f"✅ **Excellent grid convergence**: {convergence:.1f}% variation")
+    elif convergence < 5:
+        commentary.append(f"✓ **Good grid convergence**: {convergence:.1f}% variation")
+    else:
+        commentary.append(f"⚠️ **Poor grid convergence**: {convergence:.1f}% variation")
+    
+    # Method comparison
+    ratio = results['C_Di_maskell'] / results['C_Di_ke']
+    if 0.8 < ratio < 1.2:
+        commentary.append(f"✅ **Good method agreement**: Maskell/KE ratio = {ratio:.2f}")
+    else:
+        commentary.append(f"⚠️ **Method disagreement**: Maskell/KE ratio = {ratio:.2f}")
+    
+    # Physical interpretation
+    theory_ratio = results['C_Di_maskell'] / results['C_Di_theory']
+    if theory_ratio > 1.5:
+        commentary.append(f"⚠️ **High induced drag**: {theory_ratio:.1f}× theoretical")
+    elif theory_ratio < 0.5:
+        commentary.append(f"⚠️ **Low induced drag**: {theory_ratio:.1f}× theoretical")
+    else:
+        commentary.append(f"✅ **Reasonable drag**: {theory_ratio:.1f}× theoretical")
+    
+    return commentary
+
+
+def create_plots(analyzer):
+    """Create comprehensive visualization"""
+    
+    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    
+    # Get dimensions for plotting (use circulation shape as reference)
+    nz, ny = analyzer.circulation.shape
+    Y_plot = analyzer.Y_grid[:nz, :ny]
+    Z_plot = analyzer.Z_grid[:nz, :ny]
+    
+    # 1. Vorticity
+    ax = axes[0, 0]
+    vort_max = np.max(np.abs(analyzer.vorticity))
+    levels = np.linspace(-vort_max, vort_max, 21)
+    cf = ax.contourf(Y_plot*1000, Z_plot*1000, 
+                     analyzer.vorticity, levels=levels, cmap='RdBu_r')
+    skip = max(1, analyzer.Y_grid.shape[0] // 20)
+    ax.quiver(analyzer.Y_grid[::skip,::skip]*1000, analyzer.Z_grid[::skip,::skip]*1000,
+             analyzer.V_grid[::skip,::skip], analyzer.W_grid[::skip,::skip],
+             alpha=0.6, scale=60, width=0.002)
+    plt.colorbar(cf, ax=ax, label='ω_x [s⁻¹]')
+    ax.set_xlabel('Y [mm]')
+    ax.set_ylabel('Z [mm]')
+    ax.set_title(f'Vorticity (α={analyzer.alpha}°)')
+    ax.set_aspect('equal')
+    
+    # 2. Stream function
+    ax = axes[0, 1]
+    cf = ax.contourf(Y_plot*1000, Z_plot*1000,
+                     analyzer.psi, levels=20, cmap='viridis')
+    plt.colorbar(cf, ax=ax, label='ψ [m²/s]')
+    ax.set_xlabel('Y [mm]')
+    ax.set_ylabel('Z [mm]')
+    ax.set_title('Stream Function')
+    ax.set_aspect('equal')
+    
+    # 3. Velocity deficit
+    ax = axes[0, 2]
+    cf = ax.contourf(analyzer.Y_grid*1000, analyzer.Z_grid*1000,
+                     analyzer.U_pert, levels=20, cmap='coolwarm')
+    plt.colorbar(cf, ax=ax, label='U - U∞ [m/s]')
+    ax.set_xlabel('Y [mm]')
+    ax.set_ylabel('Z [mm]')
+    ax.set_title('Velocity Deficit')
+    ax.set_aspect('equal')
+    
+    # 4. Circulation
+    ax = axes[1, 0]
+    cf = ax.contourf(Y_plot*1000, Z_plot*1000,
+                     analyzer.circulation*1000, levels=20, cmap='plasma')
+    plt.colorbar(cf, ax=ax, label='Γ [mm²/s]')
+    ax.set_xlabel('Y [mm]')
+    ax.set_ylabel('Z [mm]')
+    ax.set_title('Circulation')
+    ax.set_aspect('equal')
+    
+    # 5. Cross-flow velocity
+    ax = axes[1, 1]
+    V_mag = np.sqrt(analyzer.V_grid**2 + analyzer.W_grid**2)
+    cf = ax.contourf(analyzer.Y_grid*1000, analyzer.Z_grid*1000,
+                     V_mag, levels=20, cmap='hot')
+    plt.colorbar(cf, ax=ax, label='|V_cross| [m/s]')
+    ax.set_xlabel('Y [mm]')
+    ax.set_ylabel('Z [mm]')
+    ax.set_title('Cross-Flow Velocity')
+    ax.set_aspect('equal')
+    
+    # 6. Drag integrand
+    ax = axes[1, 2]
+    drag_int = analyzer.psi * analyzer.circulation
+    cf = ax.contourf(Y_plot*1000, Z_plot*1000,
+                     drag_int*1000, levels=20, cmap='RdYlBu_r')
+    plt.colorbar(cf, ax=ax, label='ψ·Γ [×10⁻³]')
+    ax.set_xlabel('Y [mm]')
+    ax.set_ylabel('Z [mm]')
+    ax.set_title('Drag Integrand (Maskell)')
+    ax.set_aspect('equal')
+    
+    plt.tight_layout()
+    return fig
+
+
+def plot_convergence(df_conv):
+    """Plot grid convergence"""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    
+    # Convergence plot
+    ax = axes[0]
+    ax.plot(df_conv['n_cells'], df_conv['C_Di_maskell'], 'bo-', 
+           linewidth=2, markersize=8, label='Maskell')
+    ax.plot(df_conv['n_cells'], df_conv['C_Di_ke'], 'rs--', 
+           linewidth=2, markersize=8, label='KE')
+    ax.set_xlabel('Number of Grid Cells')
+    ax.set_ylabel('C_Di')
+    ax.set_title('Grid Convergence Study')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    # Error plot
+    ax = axes[1]
+    C_Di_ref = df_conv['C_Di_maskell'].iloc[-1]
+    rel_error = np.abs(df_conv['C_Di_maskell'] - C_Di_ref) / C_Di_ref * 100
+    ax.semilogy(df_conv['n_cells'], rel_error, 'go-', linewidth=2, markersize=8)
+    ax.axhline(1, color='r', linestyle='--', label='1% threshold')
+    ax.set_xlabel('Number of Grid Cells')
+    ax.set_ylabel('Relative Error [%]')
+    ax.set_title('Convergence Error')
+    ax.legend()
+    ax.grid(True, alpha=0.3, which='both')
+    
+    plt.tight_layout()
+    return fig
+
+
+# ============================================================================
+# STREAMLIT INTERFACE
+# ============================================================================
+
+def main():
+    """Main Streamlit application"""
+    
+    # Title
+    st.title("✈️ PTV Wake Survey Analysis")
+    st.markdown("### Complete Induced Drag Analysis")
+    st.markdown("---")
+    
+    # Sidebar
+    with st.sidebar:
+        st.header("📋 Configuration")
+        
+        st.subheader("Wing Geometry")
+        span = st.number_input("Span [mm]", value=420.0, min_value=1.0) / 1000
+        chord = st.number_input("Chord [mm]", value=300.0, min_value=1.0) / 1000
+        
+        st.subheader("Test Conditions")
+        U_inf = st.number_input("Velocity [m/s]", value=10.0, min_value=0.1)
+        rho = st.number_input("Density [kg/m³]", value=1.225, min_value=0.1)
+        alpha = st.number_input("Angle [°]", value=4.0)
+        
+        st.subheader("Analysis Options")
+        grid_res = st.slider("Grid Resolution", 40, 120, 80, 20)
+        run_convergence = st.checkbox("Grid Convergence Study", value=True)
+        
+        st.subheader("Measurement Plane")
+        use_manual_xc = st.checkbox("Manual x/c Override", value=False)
+        if use_manual_xc:
+            manual_xc = st.number_input("x/c Ratio", value=1.0, min_value=0.0, max_value=10.0, step=0.1)
+            st.info("💡 Enter the actual downstream distance as x/c ratio")
+        else:
+            manual_xc = None
+        
+        st.markdown("**OR**")
+        
+        use_te_position = st.checkbox("Set Trailing Edge Position", value=False)
+        if use_te_position:
+            te_position = st.number_input("Trailing Edge X [mm]", value=0.0, step=10.0)
+            st.info("💡 Enter the X coordinate of your wing's trailing edge")
+        else:
+            te_position = None
+        
+        st.markdown("---")
+    
+    # File upload
+    uploaded_file = st.file_uploader("Upload LaVision CSV", type=['csv'])
+    
+    if uploaded_file is not None:
+        try:
+            # Load data
+            df = pd.read_csv(uploaded_file)
+            st.success(f"✅ Loaded {len(df)} data points")
+            
+            # Show preview
+            with st.expander("📊 Data Preview"):
+                st.dataframe(df.head())
+                
+            # Show coordinate system info
+            with st.expander("🔍 Coordinate System Diagnostic"):
+                # Find X column
+                x_cols = [col for col in df.columns if 'x' in col.lower() or 'X' in col]
+                if x_cols:
+                    x_col = x_cols[0]
+                    x_values = df[x_col].values
+                    st.write(f"**X Column:** `{x_col}`")
+                    st.write(f"**X Range:** {x_values.min():.1f} to {x_values.max():.1f} mm")
+                    st.write(f"**X Mean:** {x_values.mean():.1f} mm")
+                    st.write(f"**X Spread:** {x_values.max() - x_values.min():.1f} mm")
+                    st.warning(f"⚠️ If your trailing edge is NOT at X=0, use the adjustment options in the sidebar!")
+
+            
+            # Initialize
+            analyzer = WakeSurveyAnalysis(span, chord, U_inf, rho, alpha)
+            
+            # Progress
+            progress = st.progress(0)
+            status = st.empty()
+            
+            # Main analysis
+            status.text("Analyzing data...")
+            analyzer.load_data(df)
+            
+            # Override x/c if manual value provided
+            if manual_xc is not None:
+                analyzer.x_c_ratio = manual_xc
+                analyzer.x_plane = manual_xc * chord
+                st.info(f"📍 Using manual x/c = {manual_xc:.2f}")
+            
+            # Adjust for trailing edge position if provided
+            elif te_position is not None:
+                # Recalculate x_plane relative to trailing edge
+                x_plane_adjusted = analyzer.x_plane - (te_position / 1000)  # Convert mm to m
+                analyzer.x_plane = x_plane_adjusted
+                analyzer.x_c_ratio = x_plane_adjusted / chord
+                st.info(f"📍 Adjusted for TE at X={te_position:.0f}mm → x/c = {analyzer.x_c_ratio:.2f}")
+            
+            progress.progress(30)
+            
+            results = analyzer.full_analysis(grid_res)
+            progress.progress(60)
+            
+            # Grid convergence
+            if run_convergence:
+                status.text("Running grid convergence study...")
+                df_conv, convergence = grid_convergence_study(
+                    WakeSurveyAnalysis(span, chord, U_inf, rho, alpha),
+                    df, [40, 60, 80, 100]
+                )
+                progress.progress(80)
+            else:
+                convergence = 0
+                df_conv = None
+            
+            # Commentary
+            status.text("Generating commentary...")
+            commentary = generate_commentary(results, convergence, 
+                                            results['has_vorticity'],
+                                            analyzer.x_c_ratio)
+            progress.progress(90)
+            
+            # Plots
+            status.text("Creating visualizations...")
+            fig_wake = create_plots(analyzer)
+            if df_conv is not None:
+                fig_conv = plot_convergence(df_conv)
+            progress.progress(100)
+            status.text("✅ Complete!")
+            
+            st.markdown("---")
+            
+            # Results
+            st.header("📈 Results")
+            
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                st.metric("C_Di (Maskell)", f"{results['C_Di_maskell']:.6f}")
+            with col2:
+                st.metric("C_Di (KE)", f"{results['C_Di_ke']:.6f}")
+            with col3:
+                st.metric("Theory (1/πAR)", f"{results['C_Di_theory']:.6f}")
+            with col4:
+                ratio = results['C_Di_maskell'] / results['C_Di_theory']
+                st.metric("Ratio", f"{ratio:.2f}×")
+            
+            # Add measurement plane info
+            st.markdown("---")
+            st.subheader("📍 Measurement Location")
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("X Plane", f"{analyzer.x_plane*1000:.1f} mm")
+            with col2:
+                st.metric("x/c Ratio", f"{analyzer.x_c_ratio:.2f}")
+            with col3:
+                # Quality indicator
+                if 0.5 <= analyzer.x_c_ratio <= 1.5:
+                    st.metric("Location Quality", "✅ Good")
+                elif analyzer.x_c_ratio < 0.5:
+                    st.metric("Location Quality", "⚠️ Too Close")
+                else:
+                    st.metric("Location Quality", "⚠️ Too Far")
+            
+            # Commentary
+            st.subheader("🔍 Expert Commentary")
+            for comment in commentary:
+                st.markdown(comment)
+            
+            # Plots
+            st.markdown("---")
+            st.header("📊 Visualizations")
+            
+            tab1, tab2 = st.tabs(["Wake Structure", "Grid Convergence"])
+            
+            with tab1:
+                st.pyplot(fig_wake)
+            
+            with tab2:
+                if df_conv is not None:
+                    st.pyplot(fig_conv)
+                    st.subheader("Convergence Data")
+                    st.dataframe(df_conv.style.format({
+                        'C_Di_maskell': '{:.6f}',
+                        'C_Di_ke': '{:.6f}',
+                        'max_vorticity': '{:.1f}'
+                    }))
+                else:
+                    st.info("Enable grid convergence study in sidebar")
+            
+            # Report
+            st.markdown("---")
+            st.subheader("📄 Report")
+            
+            report = f"""
+## Wake Analysis Report
+
+### Configuration
+- Wing: {span*1000:.0f} mm × {chord*1000:.0f} mm (AR={span/chord:.2f})
+- Conditions: U∞={U_inf:.1f} m/s, α={alpha:.1f}°
+- Data Points: {results['n_points']:,}
+
+### Measurement Location
+- X Plane: {analyzer.x_plane*1000:.1f} mm
+- x/c Ratio: {analyzer.x_c_ratio:.2f}
+- Location Quality: {'✅ Good (0.5 < x/c < 1.5)' if 0.5 <= analyzer.x_c_ratio <= 1.5 else '⚠️ Suboptimal'}
+
+### Results
+- **C_Di (Maskell):** {results['C_Di_maskell']:.6f}
+- **C_Di (KE):** {results['C_Di_ke']:.6f}
+- **Theory (1/πAR):** {results['C_Di_theory']:.6f}
+- **Ratio:** {results['C_Di_maskell']/results['C_Di_theory']:.2f}×
+
+### Quality
+- Grid Convergence: {convergence:.1f}%
+- Max Vorticity: {results['max_vorticity']:.1f} s⁻¹
+- Has LaVision Vorticity: {"Yes ✅" if results['has_vorticity'] else "No ⚠️"}
+
+### Commentary
+{chr(10).join(['- ' + c for c in commentary])}
+"""
+            
+            st.markdown(report)
+            st.download_button("📥 Download Report", report, 
+                             f"wake_report_alpha{alpha:.0f}.txt")
+            
+        except Exception as e:
+            st.error(f"❌ Error: {str(e)}")
+            st.exception(e)
+    
+    else:
+        st.info("""
+        ### 📖 Instructions
+        
+        1. Configure wing parameters in sidebar
+        2. Upload your LaVision CSV file
+        3. Get instant analysis with commentary!
+        
+        **Requirements:** CSV must have X, Y, Z, U, V, W columns
+        """)
+
+
+if __name__ == "__main__":
+    main()
